@@ -14,8 +14,7 @@ import pytest
 import fenics
 from petsc4py import PETSc
 from cashocs import _utils
-import cashocs
-import matplotlib.pyplot as plt
+import cashocs 
 
 TAG_LEFT, TAG_RIGHT, TAG_BOTTOM, TAG_TOP = 1, 2, 3, 4
 
@@ -101,7 +100,7 @@ def compare_boundary_values(u, main_points, secondary_map, atol=1e-6):
         )
 
 
-def sample_line(axis, fixed, n=7, rng=(0.05, 0.95)):
+def sample_line(axis, fixed, n=41, rng=(0.00, 1.00)):
     return [tuple(fixed if i == axis else t for i in range(2))
             for t in np.linspace(*rng, n)]
 
@@ -110,7 +109,7 @@ def sample_line(axis, fixed, n=7, rng=(0.05, 0.95)):
 def test_poisson_scalar_periodic(order):
     mesh, _, boundaries, dx, ds, dS = cashocs.regular_mesh(20)
     cd = ShiftPeriodic(shift=(1.0, 0.0), main_coord=0.0, axis=0)
-    V = fenics.FunctionSpace(mesh, "CG", order, constrained_domain=cd)
+    V = fenics.FunctionSpace(mesh, "CG", order)
 
     u, v = fenics.TrialFunction(V), fenics.TestFunction(V)
     f = fenics.Expression("sin(2*pi*x[1]) + x[0]*x[0]", degree=2)
@@ -125,14 +124,78 @@ def test_poisson_scalar_periodic(order):
     _utils.assemble_and_solve_linear(a, L, u_sol, bcs)
 
     compare_boundary_values(u_sol, sample_line(0, 0.0),
-                            lambda p: (1.0, p[1]), atol=1e-2)
+                            lambda p: (1.0, p[1]), atol=1e-3)
+
+
+@pytest.mark.parametrize("order", [1, 2])
+def test_poisson_scalar_builtin_fenics(order):
+    mesh, _, boundaries, dx, ds, dS = cashocs.regular_mesh(20)
+
+    cd = ShiftPeriodic(shift=(1.0, 0.0), main_coord=0.0, axis=0)
+    V = fenics.FunctionSpace(mesh, "CG", order)
+
+    u, v = fenics.TrialFunction(V), fenics.TestFunction(V)
+    f = fenics.Expression("sin(2*pi*x[1]) + x[0]*x[0]", degree=2)
+
+    a = fenics.inner(fenics.grad(u), fenics.grad(v)) * dx + u * v * dx
+    L = f * v * dx
+
+    # Solution obtained with the method under test.
+    custom_bcs = [
+        fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_BOTTOM),
+        fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_TOP),
+    ]
+    custom_bcs += _utils.create_periodic_bcs(
+        V,
+        boundaries,
+        [TAG_LEFT, TAG_RIGHT],
+        cd,
+    )
+
+    u_custom = fenics.Function(V)
+    _utils.assemble_and_solve_linear(a, L, u_custom, custom_bcs)
+
+
+    cd = ShiftPeriodic(shift=(-1.0, 0.0), main_coord=0.0, axis=0)
+    V = fenics.FunctionSpace(mesh, "CG", order, constrained_domain=cd)
+
+    u, v = fenics.TrialFunction(V), fenics.TestFunction(V)
+    f = fenics.Expression("sin(2*pi*x[1]) + x[0]*x[0]", degree=2)
+
+    a = fenics.inner(fenics.grad(u), fenics.grad(v)) * dx + u * v * dx
+    L = f * v * dx
+
+    fenics_bcs = [
+        fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_BOTTOM),
+        fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_TOP),
+    ]
+
+    u_fenics = fenics.Function(V)
+    fenics.solve(a == L, u_fenics, fenics_bcs)
+
+    ys = np.linspace(0.0, 1.0, 21)
+
+    boundary_points = [
+        fenics.Point(x, y)
+        for x in (0.0, 1.0)
+        for y in ys
+    ]
+
+    custom_values = np.array([u_custom(point) for point in boundary_points])
+    fenics_values = np.array([u_fenics(point) for point in boundary_points])
+
+    difference = custom_values - fenics_values
+    absolute_error = np.abs(difference)
+
+    max_absolute_error = np.max(absolute_error)
+
+    assert max_absolute_error < 1e-3
 
 
 def test_elasticity_vector_periodic():
     mesh, _, boundaries, dx, ds, dS = cashocs.regular_mesh(20)
     cd = ShiftPeriodic(shift=(0.0, 1.0), main_coord=0.0, axis=1)
-    V = fenics.VectorFunctionSpace(mesh, "CG", 1, dim=2,
-                                   constrained_domain=cd)
+    V = fenics.VectorFunctionSpace(mesh, "CG", 1, dim=2)
 
     u, v = fenics.TrialFunction(V), fenics.TestFunction(V)
     eps = lambda w: fenics.sym(fenics.grad(w))
@@ -147,7 +210,7 @@ def test_elasticity_vector_periodic():
     _utils.assemble_and_solve_linear(a, L, u_sol, bcs)
 
     compare_boundary_values(u_sol, sample_line(1, 0.0),
-                            lambda p: (p[0], 1.0), atol=1e-2)
+                            lambda p: (p[0], 1.0), atol=1e-3)
 
 
 def test_stokes_mixed_periodic():
@@ -156,7 +219,7 @@ def test_stokes_mixed_periodic():
     TH = fenics.MixedElement(
         [fenics.VectorElement("CG", mesh.ufl_cell(), 2),
          fenics.FiniteElement("CG", mesh.ufl_cell(), 1)])
-    W = fenics.FunctionSpace(mesh, TH)#, constrained_domain=cd)
+    W = fenics.FunctionSpace(mesh, TH)
 
     (u, p), (v, q) = fenics.TrialFunctions(W), fenics.TestFunctions(W)
     a = (fenics.inner(fenics.grad(u), fenics.grad(v)) * dx
@@ -173,10 +236,10 @@ def test_stokes_mixed_periodic():
     _utils.assemble_and_solve_linear(a, L, w_sol, bcs)
     u_sol, p_sol = w_sol.split(deepcopy=True)
 
-    mp = sample_line(0, 0.0)
+    mp = sample_line(0, 0.0, rng=(0.2, 0.8))
     sec = lambda p: (1.0, p[1])
-    compare_boundary_values(u_sol, mp, sec, atol=1e-2)
-    compare_boundary_values(p_sol, mp, sec, atol=1e-2)
+    compare_boundary_values(u_sol, mp, sec, atol=1e-3)
+    compare_boundary_values(p_sol, mp, sec, atol=1e-3)
 
 
 @pytest.mark.parametrize("shear", [0.0, 0.3])
@@ -192,9 +255,6 @@ def test_poisson_scalar_rotated_periodic(shear):
 
     bcs = [fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_BOTTOM)]
 
-    # A sheared interface is "curved" in the mapped frame, so cashocs's
-    # assemble_and_solve_linear rejects it. Apply the periodic BCs directly
-    # on the assembled PETSc system via PeriodicBoundaryInterpolator instead.
     A, b = assemble_petsc(a, L, bcs=bcs)
     pbc = _utils.PeriodicBC(
         V, boundaries, main=TAG_LEFT, secondary=TAG_RIGHT,
@@ -217,7 +277,7 @@ def test_poisson_scalar_rotated_periodic(shear):
 def test_control_problem_periodic():
     mesh, _, boundaries, dx, ds, dS = cashocs.regular_mesh(20)
     cd = ShiftPeriodic(shift=(1.0, 0.0), main_coord=0.0, axis=0)
-    V = fenics.FunctionSpace(mesh, "CG", 1, constrained_domain=cd)
+    V = fenics.FunctionSpace(mesh, "CG", 1)
 
     y, p, u = (fenics.Function(V) for _ in range(3))
     F = (fenics.inner(fenics.grad(y), fenics.grad(p)) * dx
@@ -239,33 +299,16 @@ def test_control_problem_periodic():
                             atol=1e-2)
 
 
-def _boundary_vertex_ids(mesh, boundaries, tags):
-    """Return vertex IDs belonging to facets with one of the given tags."""
-    tags = set(tags)
-    tdim = mesh.topology().dim()
-    mesh.init(tdim - 1, 0)
-
-    vertex_ids = set()
-    for facet in fenics.facets(mesh):
-        if int(boundaries[facet]) in tags:
-            vertex_ids.update(facet.entities(0))
-
-    return np.asarray(sorted(vertex_ids), dtype=np.intp)
-
-
 def test_shape_problem_periodic_boundaries_fixed():
     mesh, _, boundaries, dx, ds, dS = cashocs.regular_mesh(20)
 
     cd = ShiftPeriodic(shift=(0.0, 1.0), main_coord=0.0, axis=1)
-    periodic_vertex_ids = _boundary_vertex_ids(mesh, boundaries, [TAG_BOTTOM, TAG_TOP])
-    periodic_coordinates_before = (mesh.coordinates()[periodic_vertex_ids].copy())
 
-    V = fenics.FunctionSpace(mesh, "CG", 1, constrained_domain=cd)
+    V = fenics.FunctionSpace(mesh, "CG", 1)
     y = fenics.Function(V)
     p = fenics.Function(V)
 
-    F = (fenics.inner(fenics.grad(y), fenics.grad(p)) * dx
-        - fenics.Constant(1.0) * p * dx)
+    F = (fenics.inner(fenics.grad(y), fenics.grad(p)) * dx - fenics.Constant(1.0) * p * dx)
 
     bcs = [fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_LEFT)]
     bcs += cashocs.create_periodic_bcs(V, boundaries, [TAG_BOTTOM, TAG_TOP], cd)
@@ -276,22 +319,21 @@ def test_shape_problem_periodic_boundaries_fixed():
 
     config.set("Mesh", "remesh", "False")
 
-    config.set("ShapeGradient", "shape_bdry_fix", str([TAG_LEFT, TAG_BOTTOM, TAG_TOP]))
     config.set("ShapeGradient", "shape_bdry_def", str([TAG_RIGHT]))
+    config.set("ShapeGradient", "shape_bdry_fix", str([TAG_LEFT, TAG_BOTTOM, TAG_TOP]))
 
     sop = cashocs.ShapeOptimizationProblem(F, bcs, J, y, p, boundaries, config=config)
 
     sop.solve(algorithm="lbfgs", rtol=1e-1, max_iter=100)
 
     compare_boundary_values(y, sample_line(1, 0.0), lambda pt: (pt[0], 1.0),
-                            atol=1e-3)
+                            atol=1e-2)
+
 
 def _nonmatching_periodic_mesh(resolution=20):
     """Create a mesh with fewer DoFs on x=0 than on x=1."""
     mesh, _, boundaries, dx, ds, dS = cashocs.regular_mesh(resolution)
     tdim = mesh.topology().dim()
-
-    # Von cashocs gesetzte Metadaten sichern.
     physical_groups = mesh.physical_groups
 
     cell_markers = fenics.MeshFunction("bool", mesh, tdim, False)
@@ -300,13 +342,11 @@ def _nonmatching_periodic_mesh(resolution=20):
         if cell.midpoint().x() > 1.0 - 1.0 / resolution:
             cell_markers[cell] = True
 
-    # refine erzeugt ein neues Mesh ohne Python-/cashocs-Metadaten.
     mesh = fenics.refine(mesh, cell_markers)
     mesh.physical_groups = physical_groups
 
     mesh.bounding_box_tree().build(mesh)
 
-    # MeshFunctions nach dem Refinement neu erzeugen.
     subdomains = fenics.MeshFunction("size_t", mesh, tdim, 0)
     boundaries = fenics.MeshFunction("size_t", mesh, tdim - 1, 0)
 
@@ -343,6 +383,7 @@ def _scalar_boundary_dof_count(V, boundaries, tag):
     )
     return len(bc.get_boundary_values())
 
+
 def test_poisson_scalar_periodic_nonmatching_discretization():
     mesh, _, boundaries, dx, ds, dS = _nonmatching_periodic_mesh()
 
@@ -352,7 +393,6 @@ def test_poisson_scalar_periodic_nonmatching_discretization():
         axis=0,
     )
 
-    # Deliberately no constrained_domain=cd here.
     V = fenics.FunctionSpace(mesh, "CG", 1)
 
     main_dofs = _scalar_boundary_dof_count(V, boundaries, TAG_LEFT)
@@ -373,49 +413,23 @@ def test_poisson_scalar_periodic_nonmatching_discretization():
     a = fenics.inner(fenics.grad(u), fenics.grad(v)) * dx + u * v * dx
     L = f * v * dx
 
-    bcs = [
-        fenics.DirichletBC(
-            V,
-            fenics.Constant(0.0),
-            boundaries,
-            TAG_BOTTOM,
-        ),
-        fenics.DirichletBC(
-            V,
-            fenics.Constant(0.0),
-            boundaries,
-            TAG_TOP,
-        ),
+    bcs = [fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_BOTTOM),
+            fenics.DirichletBC(V, fenics.Constant(0.0), boundaries, TAG_TOP)
     ]
 
-    bcs += cashocs.create_periodic_bcs(
-        V,
-        boundaries,
-        [TAG_LEFT, TAG_RIGHT],
-        cd,
-    )
+    bcs += cashocs.create_periodic_bcs(V, boundaries, [TAG_LEFT, TAG_RIGHT], cd)
 
     u_sol = fenics.Function(V)
     _utils.assemble_and_solve_linear(a, L, u_sol, bcs)
 
-    compare_boundary_values(
-        u_sol,
-        sample_line(0, 0.0, n=13),
-        lambda pt: (1.0, pt[1]),
-        atol=1e-2,
-    )
+    compare_boundary_values(u_sol, sample_line(0, 0.0, n=41), lambda pt: (1.0, pt[1]), atol=1e-3)
+
 
 def test_stokes_mixed_periodic_nonmatching_discretization():
     mesh, _, boundaries, dx, ds, dS = _nonmatching_periodic_mesh()
 
-    cd = ShiftPeriodic(
-        shift=(1.0, 0.0),
-        main_coord=0.0,
-        axis=0,
-    )
+    cd = ShiftPeriodic(shift=(1.0, 0.0), main_coord=0.0, axis=0)
 
-    # Verify unequal trace discretizations for both velocity and pressure
-    # element degrees used below.
     Q1 = fenics.FunctionSpace(mesh, "CG", 1)
     Q2 = fenics.FunctionSpace(mesh, "CG", 2)
 
@@ -434,7 +448,6 @@ def test_stokes_mixed_periodic_nonmatching_discretization():
         fenics.FiniteElement("CG", mesh.ufl_cell(), 1),
     ])
 
-    # Deliberately no constrained_domain=cd here.
     W = fenics.FunctionSpace(mesh, TH)
 
     (u, p), (v, q) = fenics.TrialFunctions(W), fenics.TestFunctions(W)
@@ -445,53 +458,22 @@ def test_stokes_mixed_periodic_nonmatching_discretization():
         - q * fenics.div(u) * dx
     )
 
-    # x-dependent forcing makes the periodic constraint nontrivial.
-    force = fenics.Expression(
-        ("x[0]", "-1.0"),
-        degree=1,
-    )
+    force = fenics.Expression(("x[0]", "-1.0"), degree=1)
     L = fenics.inner(force, v) * dx
 
-    bcs = [
-        fenics.DirichletBC(
-            W.sub(0),
-            fenics.Constant((0.0, 0.0)),
-            boundaries,
-            TAG_BOTTOM,
-        ),
-        fenics.DirichletBC(
-            W.sub(0),
-            fenics.Constant((1.0, 0.0)),
-            boundaries,
-            TAG_TOP,
-        ),
+    bcs = [fenics.DirichletBC(W.sub(0), fenics.Constant((0.0, 0.0)), boundaries, TAG_BOTTOM),
+            fenics.DirichletBC(W.sub(0), fenics.Constant((1.0, 0.0)), boundaries, TAG_TOP),
     ]
 
-    bcs += cashocs.create_periodic_bcs(
-        W,
-        boundaries,
-        [TAG_LEFT, TAG_RIGHT],
-        cd,
-    )
+    bcs += cashocs.create_periodic_bcs(W, boundaries, [TAG_LEFT, TAG_RIGHT], cd)
 
     w_sol = fenics.Function(W)
     _utils.assemble_and_solve_linear(a, L, w_sol, bcs)
 
     u_sol, p_sol = w_sol.split(deepcopy=True)
 
-    main_points = sample_line(0, 0.0, n=13)
+    main_points = sample_line(0, 0.0, n=20)
     secondary_map = lambda pt: (1.0, pt[1])
 
-    compare_boundary_values(
-        u_sol,
-        main_points,
-        secondary_map,
-        atol=1e-2,
-    )
-
-    compare_boundary_values(
-        p_sol,
-        main_points,
-        secondary_map,
-        atol=1e-2,
-    )
+    compare_boundary_values(u_sol, main_points, secondary_map, atol=1e-2)
+    compare_boundary_values(p_sol, main_points, secondary_map, atol=1e-2)

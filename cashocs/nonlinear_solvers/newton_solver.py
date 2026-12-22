@@ -277,11 +277,23 @@ class _NewtonSolver:
 
         for pbc in self.pbcs:
             PBI = _utils.PeriodicBoundaryInterpolator(pbc)
-            self.A_matrix = PBI.apply_periodic_bcs(self.A_matrix)
-            self.b = PBI.apply_periodic_bcs(self.residual)
+            PBI.apply_periodic_bcs(self.A_fenics)
+            PBI.apply_periodic_bcs(self.residual)
+
+        if self.dbcs is not None:
+            for bc in self.dbcs:
+                bc.apply(self.A_fenics, self.residual)
 
         if self.preconditioner_form is not None:
             self.assembler_pc.assemble(self.P_fenics)
+            for pbc in self.pbcs:
+                PBI = _utils.PeriodicBoundaryInterpolator(pbc)
+                PBI.apply_periodic_bcs(self.P_fenics)
+
+            if self.dbcs is not None:
+                for bc in self.dbcs:
+                    bc.apply(self.P_fenics)
+                
             self.P_fenics.ident_zeros()
             self.P_matrix = self.P_fenics.mat()  # pylint: disable=invalid-name
         else:

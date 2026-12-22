@@ -153,18 +153,22 @@ def assemble_petsc_system(
         b_tensor = fenics.PETScVector(comm)
 
     # Split boundary conditions
-    if type(bcs) == list:
+    if isinstance(bcs, list):
         dbcs = [bc for bc in bcs if type(bc) != forms_module.PeriodicBC]
-        pbcs = [bc for bc in bcs if type(bc) == forms_module.PeriodicBC]
-    elif type(bcs) == fenics.DirichletBC:
+        pbcs = [bc for bc in bcs if isinstance(bc, forms_module.PeriodicBC)]
+    elif isinstance(bcs, fenics.DirichletBC):
         dbcs = [bcs]
-        pbcs = []
-    elif type(bcs) == forms_module.PeriodicBC:
-        dbcs = []
+        pbcs = None
+    elif isinstance(bcs, forms_module.PeriodicBC):
+        dbcs = None
         pbcs = [bcs]
     else:
         dbcs = bcs
-        pbcs = []
+        pbcs = None
+
+    if pbcs:
+        A_tensor = fenics.PETScMatrix(comm)
+        b_tensor = fenics.PETScVector(comm)
     
     try:
         fenics.assemble_system(
@@ -185,7 +189,6 @@ def assemble_petsc_system(
             "In your config, in the StateSystem section, "
             "try using is_linear = False."
         ) from value_exception
-    A_tensor.ident_zeros()
 
     if preconditioner_form is not None:
         P_tensor = fenics.PETScMatrix()  # pylint: disable=invalid-name
@@ -198,19 +201,35 @@ def assemble_petsc_system(
             A_tensor=P_tensor,
             b_tensor=c_tensor,
         )
+
+        if pbcs:
+            for pbc in pbcs:
+                PeriodicBoundaryInterpolator(pbc).apply_periodic_bcs(P_tensor)
+
+        if dbcs:
+            for bc in dbcs:
+                bc.apply(P_tensor)
+
         P_tensor.ident_zeros()
         P = P_tensor.mat()  # pylint: disable=invalid-name
     else:
         P = None  # pylint: disable=invalid-name
 
+    if pbcs:
+        for pbc in pbcs:
+            PBI = PeriodicBoundaryInterpolator(pbc)
+            PBI.apply_periodic_bcs(A_tensor)
+            PBI.apply_periodic_bcs(b_tensor)
+
+    if dbcs:
+        for bc in dbcs:
+            if isinstance(bc, fenics.DirichletBC):
+                bc.apply(A_tensor, b_tensor)
+
+    A_tensor.ident_zeros()
+
     A = A_tensor.mat()  # pylint: disable=invalid-name
     b = b_tensor.vec()
-
-    for pbc in pbcs:
-        PBI = PeriodicBoundaryInterpolator(pbc)
-        A = PBI.apply_periodic_bcs(A_tensor)
-        b = PBI.apply_periodic_bcs(b_tensor)
-
 
     return A, b, P
 
@@ -849,12 +868,11 @@ class PeriodicBoundaryInterpolator:
         matrix and vector.
 
     Notes:
-        This class only works properly for linear and quadratic function spaces.
+        This class only works properly for linear and quadratic function spaces and CG elements.
         The supported types of function spaces are:
         FiniteElement,
         VectorElement,
         MixedElement of FiniteElement or VectorElement.
-        Not properly matching meshes may result in numerical errors and oscillations.
 
     """
     def __init__(
@@ -872,6 +890,7 @@ class PeriodicBoundaryInterpolator:
         self.tag_main: int = pbc.main_idc
         self.tag_secondary: int = pbc.secondary_idc
         self._DEGREE = {'linear': 1, 'quadratic': 2, 1: 1, 2: 2}
+        self.family = self.functionspace.ufl_element().family()
 
         self.mesh = self.functionspace.mesh()
         self.dof_coord = self.functionspace.tabulate_dof_coordinates()
@@ -1054,7 +1073,8 @@ class PeriodicBoundaryInterpolator:
             degree: int,
             vec: bool,
             sinus: float, 
-            cosinus: float
+            cosinus: float,
+            int_type: str
         ) -> PETSc.Mat:
         ''' 
         Returns a matrix that modifies the rows and columns of the matrix it is multiplied with such that periodic boundary conditions can be implemented. Secondary rows and columns are copied onto the corresponding main rows using the given interpolation matrix and are then zeroed out.
@@ -1071,18 +1091,27 @@ class PeriodicBoundaryInterpolator:
             for idx in np.concatenate([self.dof_indices[subspace_counter+1], self.dof_indices[subspace_counter+3]]).astype(int):
                 T[idx, idx] = 0.0
 
-            int_matrix_xx = cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree, self.main_all[int(subspace_counter/2)])
-            int_matrix_xy = sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+2], self.dof_indices[subspace_counter+3], degree, self.main_all[int(subspace_counter/2)+1])
-            int_matrix_yx = - sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+4], self.dof_indices[subspace_counter+5], degree, self.main_all[int(subspace_counter/2)+2])
-            int_matrix_yy = cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+6], self.dof_indices[subspace_counter+7], degree, self.main_all[int(subspace_counter/2)+3])
+            if int_type == "mortar":
+                int_matrix_xx = cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree, self.main_all[int(subspace_counter/2)])
+                int_matrix_xy = sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+2], self.dof_indices[subspace_counter+3], degree, self.main_all[int(subspace_counter/2)+1])
+                int_matrix_yx = - sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+4], self.dof_indices[subspace_counter+5], degree, self.main_all[int(subspace_counter/2)+2])
+                int_matrix_yy = cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+6], self.dof_indices[subspace_counter+7], degree, self.main_all[int(subspace_counter/2)+3])
+            elif int_type == "interpolation":
+                int_matrix_xx = cosinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree)
+                int_matrix_xy = sinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter+2], self.dof_indices[subspace_counter+3], degree)
+                int_matrix_yx = - sinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter+4], self.dof_indices[subspace_counter+5], degree)
+                int_matrix_yy = cosinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter+6], self.dof_indices[subspace_counter+7], degree)
             
             T += int_matrix_xx + int_matrix_xy + int_matrix_yx + int_matrix_yy
         else:
             for idx in self.dof_indices[subspace_counter+1].astype(int):
                 T[idx, idx] = 0.0
 
-            int_matrix = self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree, self.main_all[int(subspace_counter/2)])
-            
+            if int_type == "mortar":
+                int_matrix = self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree, self.main_all[int(subspace_counter/2)])
+            elif int_type == "interpolation":
+                int_matrix = self._create_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree)
+
             T += int_matrix
 
         T = T.tocsr()
@@ -1098,7 +1127,8 @@ class PeriodicBoundaryInterpolator:
             degree: int,
             vec: bool,
             sinus: float, 
-            cosinus: float
+            cosinus: float,
+            int_type: str
         ) -> PETSc.Mat:
         """
         Returns a Matrix that contains the constraint for mapping the secondary dofs to the main dofs.
@@ -1122,12 +1152,20 @@ class PeriodicBoundaryInterpolator:
             cols.append(self.dof_indices[subspace_counter+3])
             data.append(np.ones(s))
 
-        int_matrix_xx = - cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree, self.main_all[int(subspace_counter/2)])
+        if int_type == "mortar":
+            int_matrix_xx = - cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree, self.main_all[int(subspace_counter/2)])
+        elif int_type == "interpolation":
+            int_matrix_xx = - cosinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter], self.dof_indices[subspace_counter+1], degree)
 
         if vec:
-            int_matrix_xy = - sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+2], self.dof_indices[subspace_counter+3], degree, self.main_all[int(subspace_counter/2)+1])
-            int_matrix_yx = sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+4], self.dof_indices[subspace_counter+5], degree, self.main_all[int(subspace_counter/2)+2])
-            int_matrix_yy = - cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+6], self.dof_indices[subspace_counter+7], degree, self.main_all[int(subspace_counter/2)+3])
+            if int_type == "mortar":
+                int_matrix_xy = - sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+2], self.dof_indices[subspace_counter+3], degree, self.main_all[int(subspace_counter/2)+1])
+                int_matrix_yx = sinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+4], self.dof_indices[subspace_counter+5], degree, self.main_all[int(subspace_counter/2)+2])
+                int_matrix_yy = - cosinus * self._create_mortar_interpolation_matrix(self.dof_indices[subspace_counter+6], self.dof_indices[subspace_counter+7], degree, self.main_all[int(subspace_counter/2)+3])
+            elif int_type == "interpolation":
+                int_matrix_xy = - sinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter+2], self.dof_indices[subspace_counter+3], degree)
+                int_matrix_yx = sinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter+4], self.dof_indices[subspace_counter+5], degree)
+                int_matrix_yy = - cosinus * self._create_interpolation_matrix(self.dof_indices[subspace_counter+6], self.dof_indices[subspace_counter+7], degree)
 
         C = sparse.coo_matrix((np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))), shape=(self.n_dofs, self.n_dofs))
         
@@ -1144,7 +1182,8 @@ class PeriodicBoundaryInterpolator:
     def _implement_pbc_scalarfield(
             self, 
             subspace_counter: int, 
-            degree: int
+            degree: int,
+            int_type: str
         ) -> None:
         '''Changes the rows and columns of a Matrix or a Vector in the corresponding rows and columms
         for a scalarfunction
@@ -1155,35 +1194,37 @@ class PeriodicBoundaryInterpolator:
 
         '''
         sinus, cosinus = 0, 1
-        T = self._create_transformation_matrix(subspace_counter, degree, False, sinus, cosinus)
-        C = self._build_constraint_rows(subspace_counter, degree, False, sinus, cosinus)
+        T = self._create_transformation_matrix(subspace_counter, degree, False, sinus, cosinus, int_type)
+        C = self._build_constraint_rows(subspace_counter, degree, False, sinus, cosinus, int_type)
 
         if self.tensortype == 'mat' or self.tensortype == 'mat_wrapper':
-            K = self.matrix.mat() if isinstance(self.matrix, fenics.PETScMatrix) else self.matrix
+            K = self.matrix
+            pattern = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
 
-            K_tmp = T.transposeMatMult(K)
-            K_mod = K_tmp.matMult(T)
-            K_mod.axpy(1.0, C, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
+            K_mod = T.transposeMatMult(K).matMult(T)
+            K_mod.axpy(1.0, C, structure=pattern)
 
-            self.matrix = K_mod
+            K.zeroEntries()
+            K.axpy(1.0, K_mod, structure=pattern)
 
         elif self.tensortype == 'vec' or self.tensortype == 'vec_wrapper':
-            is_wrapper = isinstance(self.vector, fenics.PETScVector)
-            raw_in = self.vector.vec() if is_wrapper else self.vector
+            b = self.vector
 
-            y = raw_in.duplicate()
-            T.multTranspose(raw_in, y)
+            y = b.duplicate()
+            T.multTranspose(b, y)
 
             y_arr = y.getArray()
-            idx = np.asarray(self.dof_indices[subspace_counter+1],
-                            dtype=PETSc.IntType).ravel()
+            idx = np.asarray(self.dof_indices[subspace_counter + 1], dtype=PETSc.IntType).ravel()
             y_arr[idx] = 0.0
-
             y.setArray(y_arr)
-            self.vector = y
+
+            y.copy(b)
 
     def _implement_pbc_vectorfield(
-            self, subspace_counter: int, degree: int
+            self, 
+            subspace_counter: int, 
+            degree: int, 
+            int_type: str
         ) -> None:
         '''Changes the rows and columns of a Matrix or a Vector in the corresponding rows and columms
         for a vectorfunction
@@ -1195,35 +1236,106 @@ class PeriodicBoundaryInterpolator:
         '''
         sinus, cosinus = self._calculate_rotation()
         
-        T = self._create_transformation_matrix(subspace_counter, degree, True, sinus, cosinus)
-        C = self._build_constraint_rows(subspace_counter, degree, True, sinus, cosinus)
+        T = self._create_transformation_matrix(subspace_counter, degree, True, sinus, cosinus, int_type)
+        C = self._build_constraint_rows(subspace_counter, degree, True, sinus, cosinus, int_type)
 
         if self.tensortype == 'mat' or self.tensortype == 'mat_wrapper':
-            K = self.matrix.mat() if isinstance(self.matrix, fenics.PETScMatrix) else self.matrix
+            K = self.matrix
+            pattern = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
 
-            K_tmp = T.transposeMatMult(K)
-            K_mod = K_tmp.matMult(T)
-            K_mod.axpy(1.0, C, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
+            K_mod = T.transposeMatMult(K).matMult(T)
+            K_mod.axpy(1.0, C, structure=pattern)
 
-            self.matrix = K_mod
+            K.zeroEntries()
+            K.axpy(1.0, K_mod, structure=pattern)
 
         elif self.tensortype == 'vec' or self.tensortype == 'vec_wrapper':
-            is_wrapper = isinstance(self.vector, fenics.PETScVector)
-            raw_in = self.vector.vec() if is_wrapper else self.vector
+            b = self.vector
 
-            y = raw_in.duplicate()
-            T.multTranspose(raw_in, y)
+            y = b.duplicate()
+            T.multTranspose(b, y)
 
             y_arr = y.getArray()
-            idx = np.asarray(self.dof_indices[subspace_counter+1],
-                            dtype=PETSc.IntType).ravel()
-            idy = np.asarray(self.dof_indices[subspace_counter+3],
-                            dtype=PETSc.IntType).ravel()
+            idx = np.asarray(self.dof_indices[subspace_counter + 1], dtype=PETSc.IntType).ravel()
+            idy = np.asarray(self.dof_indices[subspace_counter + 3], dtype=PETSc.IntType).ravel()
+
             y_arr[idx] = 0.0
             y_arr[idy] = 0.0
-
             y.setArray(y_arr)
-            self.vector = y
+
+            y.copy(b)
+
+    def _create_interpolation_matrix(
+        self,
+        main_nearest: list[int],
+        secondary : list[int],
+        degree: int | str
+        ) -> np.NDArray[float]:
+        """Constructs a interpolation matrix between two given 1-D sets of coordinates.
+
+        Args:
+            main_nearest: unordered list of tuples or triples of the nearest dofs of the corresponding secondary list
+            secondary: unordered list of secondary dof indices
+            degree: linear or quadratic interpolation
+
+        Returns:
+            The resulting Numpy Interpolation Matrix
+
+        """
+        src_coords = np.array(self.dof_coord[main_nearest])
+        dst_coords = np.array(self.dof_coord[secondary])
+
+        if degree == 'linear' or degree == 1:
+            x  = dst_coords
+            x0 = np.empty_like(src_coords[:,1,:])
+            x1 = np.empty_like(src_coords[:,0,:])
+            self.constrained_domain.map(src_coords[:,1,:], x0)
+            self.constrained_domain.map(src_coords[:,0,:], x1)
+
+            ravelled_indices = np.array([main_nearest[:, 1], main_nearest[:, 0]]).T
+
+            v = x1 - x0
+            u = x - x0
+            t = np.sum(u * v, axis=1, keepdims=True) / np.sum(v * v, axis=1, keepdims=True)
+
+            w0 = 1-t
+            w1 = t
+
+            row_indices = np.repeat(secondary, 2)
+            col_indices = ravelled_indices.ravel()
+            weights     = np.column_stack([w0, w1]).ravel()
+
+            M = csr_matrix((weights, (row_indices, col_indices)), shape=(self.n_dofs, self.n_dofs))
+            return M
+
+        elif degree == 'quadratic' or degree == 2 or degree == 'cubic' or degree == 3:
+            x  = dst_coords
+            x0 = np.empty_like(src_coords[:,1,:])
+            x1 = np.empty_like(src_coords[:,0,:])
+            x2 = np.empty_like(src_coords[:,2,:])
+            self.constrained_domain.map(src_coords[:,1,:], x0)
+            self.constrained_domain.map(src_coords[:,0,:], x1)
+            self.constrained_domain.map(src_coords[:,2,:], x2)
+
+            ravelled_indices = np.array([main_nearest[:, 1], main_nearest[:, 0], main_nearest[:, 2]]).T
+
+            v = x2 - x0
+            u = x - x0
+            t = np.sum(u * v, axis=1, keepdims=True) / np.sum(v * v, axis=1, keepdims=True)
+
+            w0 = 2*t*t - 3*t + 1
+            w1 = 4*t*(1 - t)
+            w2 = t*(2*t - 1)
+
+            row_indices = np.repeat(secondary, 3)
+            col_indices = ravelled_indices.ravel()
+            weights     = np.column_stack([w0, w1, w2]).ravel()
+
+            M = csr_matrix((weights, (row_indices, col_indices)), shape=(self.n_dofs, self.n_dofs))
+            return M
+
+        else:
+            raise RuntimeError("No Interpolation possible")
 
     def _create_mortar_interpolation_matrix(
             self,
@@ -1260,19 +1372,12 @@ class PeriodicBoundaryInterpolator:
         main_nearest = np.asarray(main_nearest, dtype=int)
         secondary = np.asarray(secondary, dtype=int)
         main_all = np.unique(np.asarray(main_all, dtype=int))
-        
-        # clash = np.intersect1d(main_all, secondary)
-
-        # if clash.size:
-        #     raise ValueError(f'{clash.size} dofs are both main and secondary '
-        #     f'(bind corners separately): {clash[:10]}')
 
         # --- 1. gemeinsame Parametrisierung ------------------------------
         main_raw = np.asarray(self.dof_coord[main_all], dtype=float)
         main_pts = np.empty_like(main_raw)
         self.constrained_domain.map(main_raw, main_pts)
 
-        # Richtung wie bisher
         sec_pts = np.asarray(self.dof_coord[secondary], dtype=float)
         origin, tangent, span = self._fit_line_frame(np.vstack([main_pts, sec_pts]))
 
@@ -1305,7 +1410,6 @@ class PeriodicBoundaryInterpolator:
             raise ValueError(f'component count differs: secondary {nc_s} vs '
             f'main {nc_m}')
         
-        # Komponenten-Heuristik gegen die bekannte Paarung pruefen
         comp_of = np.full(self.n_dofs, -1, dtype=int)
         comp_of[main_all] = m_comp
 
@@ -1365,17 +1469,8 @@ class PeriodicBoundaryInterpolator:
             D = coo_matrix((dv, (dr, dc)), shape=(ts_node.size,) * 2).tocsc()
             P = csr_matrix(spsolve(D, Mn.tocsc()))
 
-            warnings.warn('exact projection: rows couple to all main dofs',
-            RuntimeWarning, stacklevel=2)
-
         P.data[np.abs(P.data) < drop] = 0.0
         P.eliminate_zeros()
-
-        blind = np.flatnonzero(np.asarray(P.sum(axis=0)).ravel() <= drop)
-        if blind.size:
-            warnings.warn(f'{blind.size} main nodes still have zero column sum '
-            f'- main_all likely reaches beyond the overlap',
-            RuntimeWarning, stacklevel=2)
 
         # --- 6. Streuung auf globale DOFs, komponentenweise --------------
         Pc = P.tocoo()
@@ -1483,7 +1578,9 @@ class PeriodicBoundaryInterpolator:
         return e, N
 
     def apply_periodic_bcs(
-            self, tensor: fenics.PETScMatrix | fenics.PETScVector | fenics.PETSc.Mat | fenics.PETSc.Vec
+            self, 
+            tensor: fenics.PETScMatrix | fenics.PETScVector | fenics.PETSc.Mat | fenics.PETSc.Vec,
+            int_type: str = "mortar"
         ) -> fenics.PETSc.Mat | fenics.PETSc.Vec:
         '''Rewrites a Matrix or Vector to implement periodic boundary conditions
         
@@ -1494,6 +1591,10 @@ class PeriodicBoundaryInterpolator:
             The corresponding PETScMatrix or PETScVector with the applied Periodic Boundary Conditions
         
         '''
+        valid_int_types = ("interpolation", "mortar")
+        if int_type not in valid_int_types:
+            raise ValueError(f"Invalid int_type '{int_type}'. Must be one of {valid_int_types}.")
+        
         if isinstance(tensor, fenics.PETScMatrix):
             self.n_dofs = tensor.size(0)
             self.matrix = tensor.mat()
@@ -1519,15 +1620,17 @@ class PeriodicBoundaryInterpolator:
             self.dim = fs.num_sub_spaces()
 
             if self.dim == 0:
-                self._implement_pbc_scalarfield(counter, degree)
+                self._implement_pbc_scalarfield(counter, degree, int_type)
                 return counter + 2
             elif isinstance(fs.ufl_element(), fenics.VectorElement):
-                self._implement_pbc_vectorfield(counter, degree)
+                self._implement_pbc_vectorfield(counter, degree, int_type)
                 return counter + 8
             elif isinstance(fs.ufl_element(), fenics.MixedElement):
                 for i in range(fs.num_sub_spaces()):
                     counter = apply(fs.sub(i), counter)
                 return counter
+            else:
+                raise RuntimeError("Functionspace is not fitting")
 
         apply(self.functionspace)
         

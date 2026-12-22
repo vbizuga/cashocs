@@ -119,8 +119,11 @@ def linear_solve(
 
     for pbc in pbcs:
         PBI = _utils.PeriodicBoundaryInterpolator(pbc)
-        A_matrix = PBI.apply_periodic_bcs(A_matrix)
-        b = PBI.apply_periodic_bcs(b)
+        PBI.apply_periodic_bcs(A_tensor)
+        PBI.apply_periodic_bcs(b_tensor)
+
+    for bc in dbcs:
+        bc.apply(A_tensor, b_tensor)
 
     if linear_solver is None:
         linear_solver = _utils.linalg.LinearSolver()
